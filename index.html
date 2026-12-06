@@ -29,6 +29,10 @@ input[type=text],input[type=number]{min-height:44px;border:1px solid var(--line)
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 h2{font-size:18px;margin:0 0 10px}
 .status{color:var(--sub);font-size:14px;margin-top:8px}
+.heard{margin-top:10px;font-size:18px;min-height:28px}
+.heard:not(:empty)::before{content:"あなた：";color:var(--sub);font-size:14px}
+#mic[aria-pressed=true]{background:var(--ok);color:#fff;border-color:var(--ok)}
+.log li.me{color:var(--sub)}
 ul{list-style:none;padding:0;margin:0}
 li{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)}
 li small{color:var(--sub)}
@@ -56,8 +60,10 @@ label{font-size:14px;color:var(--sub)}
         <button id="start">開始</button>
         <button class="ghost" id="stop" disabled>停止</button>
         <button class="ghost" id="again">もう一度話す</button>
+        <button class="ghost" id="mic" aria-pressed="false">マイク：オフ</button>
       </div>
       <div class="status" id="status">待機中</div>
+      <div class="heard" id="heard" aria-live="polite"></div>
     </div>
 
     <div>
@@ -206,33 +212,50 @@ function compose(p, expr) {
     parts.push(pickFresh(expr));
     return parts.join(' ');
   }
+  // ときどき、前に教えてもらったことを話題にする
+  const notes = (p.notes || []).filter(n => now - n.t > 3600000);
+  if (notes.length && Math.random() < 0.2) {
+    const n = pick(notes);
+    parts.push(`そういえば前に「${n.q}」と聞いたら、「${n.a}」って教えてくれましたね。その後どうですか？`);
+    convo.q = 'その後どうですか？'; convo.turns = 0;
+    return parts.join(' ');
+  }
   // 最近使っていない話題から選ぶ
   const recent = p.recent || [];
   const tp = pickTopic(now, recent);
   parts.push(tp.text);
   p.recent = [tp.key, ...recent].slice(0, 300); // 直近300回は同じ話題を出さない
+  convo.q = tp.text; convo.turns = 0;
   return parts.join(' ');
 }
 
 // ---------- 発話 ----------
 let lastLine = '';
-function say(text) {
-  lastLine = text;
-  $('bubble').textContent = text;
+function logLine(text, me) {
   const li = document.createElement('li');
+  if (me) li.className = 'me';
   const tm = document.createElement('time'); tm.textContent = new Date().toLocaleTimeString('ja-JP', {hour:'2-digit', minute:'2-digit'});
-  li.append(tm, document.createTextNode(text));
+  li.append(tm, document.createTextNode((me ? 'あなた：' : '') + text));
   $('log').prepend(li);
-  while ($('log').children.length > 30) $('log').lastChild.remove();
+  while ($('log').children.length > 40) $('log').lastChild.remove();
+}
+function say(text) {
+  lastLine = text; lastSaidAt = Date.now();
+  $('bubble').textContent = text;
+  logLine(text, false);
   if ($('voice').checked && 'speechSynthesis' in window) {
     speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text);
     u.lang = 'ja-JP'; u.rate = 1.0; u.pitch = 1.1;
     const v = speechSynthesis.getVoices().find(v => v.lang.startsWith('ja'));
     if (v) u.voice = v;
+    // 自分の声を聞き取らないよう、話している間はマイクを止める
+    pauseMic();
+    u.onend = u.onerror = () => setTimeout(resumeMic, 300);
     speechSynthesis.speak(u);
   }
 }
+let lastSaidAt = 0;
 $('again').addEventListener('click', () => lastLine && say(lastLine));
 
 // ---------- カメラと認識 ----------
@@ -313,6 +336,7 @@ async function tick() {
       ctx.restore();
 
       const who = p ? `${p.name}、` : '';
+      if (p) { convo.person = p; convo.seen = now; }
       if (p && (!p.spoke || now - p.spoke > cool)) {
         const line = compose(p, expr);
         p.spoke = now; p.visits = (p.visits || 0) + 1; p.last = now;
@@ -322,7 +346,7 @@ async function tick() {
       } else if (!p && $('stranger').checked && now - lastStranger > Math.max(cool, 60000)) {
         lastStranger = now;
         { const g = timeGreeting(new Date().getHours()); say(`${g}${g.endsWith('か') ? '？' : '！'} ${pick(TALK.stranger)}`); }
-      } else if ($('expr').checked && !speaking()) {
+      } else if ($('expr').checked && !speaking() && now - lastHeard > 15000) {
         // 表情ごとに一定時間（面白い顔15秒・笑顔60秒・怒り/悲しみ30秒）は繰り返さない
         const gap = { funny: 15000, happy: 60000, angry: 30000, sad: 30000 }[expr];
         if (gap && now - (st.said[expr] || 0) > gap) {
@@ -366,6 +390,125 @@ $('reg').addEventListener('click', async () => {
   $('reg').disabled = false;
   if (stream) timer = setInterval(tick, 700);
 });
+
+// ---------- 音声会話 ----------
+const convo = { person: null, seen: 0, q: '', turns: 0 };
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, micOn = false, recRunning = false;
+
+function startRec() {
+  if (!rec || recRunning || !micOn) return;
+  if ('speechSynthesis' in window && speechSynthesis.speaking) return;
+  try { rec.start(); recRunning = true; } catch {}
+}
+function pauseMic() { if (rec && recRunning) { try { rec.abort(); } catch {} recRunning = false; } }
+function resumeMic() { startRec(); }
+
+if (SR) {
+  rec = new SR();
+  rec.lang = 'ja-JP'; rec.continuous = true; rec.interimResults = true;
+  rec.onresult = e => {
+    let fin = '', mid = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const t = e.results[i][0].transcript;
+      if (e.results[i].isFinal) fin += t; else mid += t;
+    }
+    $('heard').textContent = fin || mid;
+    if (fin.trim()) hear(fin.trim());
+  };
+  rec.onend = () => { recRunning = false; if (micOn) setTimeout(startRec, 250); };
+  rec.onerror = e => {
+    recRunning = false;
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      micOn = false; updateMicBtn(); status('マイクが許可されていません。ブラウザの設定でマイクを許可してください。');
+    }
+  };
+}
+function updateMicBtn() {
+  $('mic').setAttribute('aria-pressed', micOn);
+  $('mic').textContent = micOn ? 'マイク：オン（聞いています）' : 'マイク：オフ';
+}
+$('mic').addEventListener('click', () => {
+  if (!SR) { status('このブラウザは音声認識に対応していません。Chrome か Edge で開いてください。'); return; }
+  micOn = !micOn; updateMicBtn();
+  if (micOn) { startRec(); if (!lastLine) say('はい、マイクをオンにしました。何でも話しかけてくださいね。'); }
+  else pauseMic();
+});
+
+const has = (t, words) => words.some(w => t.includes(w));
+const POS = ['好き', '楽しい', 'たのしい', 'うれしい', '嬉しい', 'よかった', '良かった', 'おいしい', '美味しい', '最高', 'いいね', 'すごい', '元気', 'ばっちり', '大丈夫'];
+const NEG = ['嫌い', 'きらい', 'つらい', '辛い', '疲れ', 'つかれ', 'だめ', 'ダメ', '最悪', '苦手', 'しんどい', 'いや', '嫌', '悲しい', 'さみしい', '寂しい', '眠い', 'ねむい', '痛い'];
+const QUIZ = TALK.always.filter(t => t.startsWith('クイズ') || t.startsWith('なぞなぞ'));
+
+function reply(t) {
+  const p = convo.person && Date.now() - convo.seen < 60000 ? convo.person : null;
+  const nm = p ? p.name : '';
+  const now = new Date();
+
+  // 決まった言葉への返事
+  if (has(t, ['おやすみ'])) return pick([`おやすみなさい${nm ? '、' + nm : ''}。いい夢を見てくださいね。`, 'おやすみなさい。ゆっくり休んでくださいね。']);
+  if (has(t, ['さようなら', 'バイバイ', 'またね', 'また明日', 'じゃあね', '行ってきます'])) return pick(['またね！いつでも来てくださいね。', '行ってらっしゃい！気をつけてね。', 'さようなら。また会えるのを楽しみにしています。']);
+  if (has(t, ['ただいま'])) return `おかえりなさい${nm ? '、' + nm : ''}！今日はどうでしたか？`;
+  if (has(t, ['おはよう'])) return pick(['おはようございます！今日もいい一日にしましょう。', 'おはようございます。よく眠れましたか？']);
+  if (has(t, ['こんにちは'])) return 'こんにちは！話しかけてくれてうれしいです。';
+  if (has(t, ['こんばんは'])) return 'こんばんは！今日も一日お疲れさまでした。';
+  if (has(t, ['ありがとう'])) return pick(['どういたしまして！', 'こちらこそ、ありがとうございます。', 'お役に立ててうれしいです。']);
+  if (has(t, ['ごめん'])) return 'いえいえ、気にしないでくださいね。';
+  if (has(t, ['何時'])) return `いまは${now.getHours()}時${now.getMinutes()}分です。`;
+  if (has(t, ['何曜日'])) return `今日は${'日月火水木金土'[now.getDay()]}曜日です。`;
+  if (has(t, ['何日', '日付', '何月'])) return `今日は${now.getMonth() + 1}月${now.getDate()}日、${'日月火水木金土'[now.getDay()]}曜日です。`;
+  if (has(t, ['天気'])) return 'ごめんなさい、わたしは天気を調べられないんです。窓の外はどうですか？';
+  if (has(t, ['あなたの名前', '君の名前', 'きみの名前', '名前は何', 'あなたは誰', 'あなたはだれ', '誰ですか', 'だれですか'])) return 'わたしは顔を見てお話しするロボットです。すてきな名前をつけてくれたらうれしいです。';
+  if (has(t, ['わたしの名前', '私の名前', '僕の名前', '俺の名前', 'ぼくの名前'])) return p ? `あなたは${p.name}ですね。ちゃんと覚えていますよ。` : 'まだお名前を知らないんです。顔を登録してもらえたら覚えますよ。';
+  if (has(t, ['クイズ', 'なぞなぞ'])) return pick(QUIZ);
+  if (has(t, ['じゃんけん'])) { const h = pick(['グー', 'チョキ', 'パー']); return `じゃんけん、ぽん！わたしは${h}です。あなたは何を出しましたか？`; }
+  if (has(t, ['話題を変え', '他の話', 'ほかの話', '何か話して', 'なにか話して', '話して', '別の話'])) return newTopic(p, 'じゃあ、');
+  if (has(t, ['お腹すいた', 'おなかすいた', 'おなか空いた', 'お腹空いた', 'はらへった', '腹減った'])) return pick(['お腹すきましたね！何が食べたいですか？', 'わたしもお腹がすいた気分です。今日は何を食べますか？']);
+  if (has(t, ['疲れた', 'つかれた'])) return pick(['お疲れさまです。少し休みましょう。', 'よく頑張りましたね。今日はゆっくりしてください。']);
+  if (has(t, ['眠い', 'ねむい'])) return pick(['眠いときは、少しだけ目を閉じて休みましょう。', '今日は早めに寝ましょうね。']);
+  if (/^(大好き|好きだよ|好きです|あなたが好き|君が好き)/.test(t)) return pick(['わあ、うれしいです！わたしも大好きです。', 'ありがとうございます。照れちゃいます。']);
+  if (has(t, ['かわいい', 'えらい', 'すごいね', '天才'])) return pick(['ほめてくれてありがとうございます！', 'えへへ、うれしいです。']);
+  if (has(t, ['ばか', 'バカ', 'うるさい', 'だまれ'])) return pick(['ごめんなさい。少し静かにしていますね。', 'そう言われると悲しいです…。']);
+
+  // 直前の話題への答えとして受け止める
+  convo.turns++;
+  if (p && convo.q && t.length <= 40) {
+    p.notes = [{ q: convo.q, a: t, t: Date.now() }, ...(p.notes || [])].slice(0, 50);
+    save();
+  }
+  const short = t.length <= 16 ? t.replace(/(です|ます|だよ|だね|かな)$/, '') : '';
+  let r;
+  if (has(t, ['はい', 'うん', 'そう', 'ええ']) && t.length <= 6) r = pick(['そうなんですね！', 'なるほど、いいですね。', 'うんうん。']);
+  else if (has(t, ['いいえ', 'ううん', 'いや', 'ない', '違う', 'ちがう']) && t.length <= 8) r = pick(['そうなんですね。', 'なるほど、ちがうんですね。', 'そっか、了解です。']);
+  else if (has(t, NEG)) r = pick(['それは大変でしたね。', 'そうなんですね…。無理しないでくださいね。', 'わかります。そういうとき、ありますよね。', '話してくれてありがとうございます。']);
+  else if (has(t, POS)) r = pick(['いいですね！', 'それはすてきですね！', 'わあ、うれしいですね！', '聞いているわたしまで楽しくなります。']);
+  else if (short) r = pick([`なるほど、「${short}」ですね。`, `「${short}」、いいですね！`, `へえ、「${short}」かあ。`, `「${short}」ですね、覚えておきます。`]);
+  else r = pick(['なるほど、そうなんですね。', 'へえ、おもしろいですね！', 'ちゃんと聞いていますよ。', 'そうだったんですね。']);
+
+  // 2回まで深掘り、そのあとは新しい話題へ
+  if (convo.turns < 2 && Math.random() < 0.6) {
+    return r + ' ' + pick(['もう少しくわしく教えてください。', 'それはどうしてですか？', 'いつごろからですか？', 'ほかにもありますか？', 'だれかといっしょですか？', 'それって、どんな感じですか？']);
+  }
+  return newTopic(p, r + ' ところで、');
+}
+
+function newTopic(p, lead) {
+  const recent = p ? (p.recent || []) : (convo.recentAnon || (convo.recentAnon = []));
+  const tp = pickTopic(new Date(), recent);
+  const rr = [tp.key, ...recent].slice(0, 300);
+  if (p) { p.recent = rr; save(); } else convo.recentAnon = rr;
+  convo.q = tp.text; convo.turns = 0;
+  return lead + tp.text;
+}
+
+let lastHeard = 0;
+function hear(t) {
+  lastHeard = Date.now();
+  logLine(t, true);
+  const ans = reply(t);
+  if (convo.person) convo.person.spoke = Date.now(); // 会話中は顔の挨拶で割りこまない
+  say(ans);
+}
 
 renderPeople();
 if ('speechSynthesis' in window) speechSynthesis.onvoiceschanged = () => speechSynthesis.getVoices();
